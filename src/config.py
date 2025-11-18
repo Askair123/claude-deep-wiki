@@ -54,11 +54,17 @@ PROMPT_RESERVED_TOKENS = 20000
 # API 配置
 # ============================================================================
 
-# Anthropic API Token（从环境变量读取）
+# Anthropic API Token（从环境变量读取，保留以备后用）
 ANTHROPIC_AUTH_TOKEN = os.environ.get("ANTHROPIC_AUTH_TOKEN")
 
+# Google API Key（用于 Gemini）
+GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY", "AIzaSyBhmxeJ1eEvs5HlcBGoG07kkdeJbVZ2I7Q")
+
 # 默认模型
-DEFAULT_MODEL = None  # None 表示使用 SDK 默认模型
+DEFAULT_MODEL = "gemini-3-pro-preview-11-2025"  # 使用 Gemini 3 Pro Preview
+
+# AI 后端选择 ("gemini" or "claude")
+AI_BACKEND = "gemini"
 
 
 # ============================================================================

@@ -1,5 +1,5 @@
 """
-Structure Scanner Agent - 结构扫描 Agent
+Structure Scanner Agent - 结构扫描 Agent (Gemini 版本)
 
 专注于代码仓库结构梳理，不做深度语义理解。
 
@@ -15,23 +15,22 @@ import sys
 import json
 from pathlib import Path
 from typing import Dict, Any, List, Optional
-
-from claude_agent_sdk import ClaudeSDKClient, ClaudeAgentOptions
+import google.generativeai as genai
 
 # 添加 src 到路径
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from mcp_servers.code_analysis_server import create_code_analysis_mcp_server
-from config import ANTHROPIC_AUTH_TOKEN, MAX_TURNS
+from config import GOOGLE_API_KEY, DEFAULT_MODEL, MAX_TURNS
 from utils.structure_prompt_builder import StructurePromptBuilder
 from utils.json_extractor import JSONExtractor
-from utils.claude_query_helper import ClaudeQueryHelper
+from utils.gemini_query_helper import GeminiQueryHelper
+from utils.gemini_tool_manager import GeminiToolManager
 
 logger = None  # 简化日志
 
 
 class StructureScannerAgent:
-    """结构扫描 Agent - 专注于模块结构梳理"""
+    """结构扫描 Agent - 专注于模块结构梳理 (使用 Gemini)"""
 
     def __init__(self, debug_helper):
         """
@@ -43,30 +42,27 @@ class StructureScannerAgent:
         self.debug_helper = debug_helper
         self.last_response = ""  # 记录最后一次响应，用于调试保存
 
-        # 创建 MCP Server
-        self._mcp_server = create_code_analysis_mcp_server()
+        # 配置 Gemini
+        genai.configure(api_key=GOOGLE_API_KEY)
 
-        # 创建 Claude Client
-        self.client = ClaudeSDKClient(
-            options=ClaudeAgentOptions(
-                env={"ANTHROPIC_AUTH_TOKEN": ANTHROPIC_AUTH_TOKEN},
-                mcp_servers={"code-analysis": self._mcp_server},
-                allowed_tools=["code-analysis/*"],
-                system_prompt="你是代码仓库结构分析专家，擅长识别项目模块划分和依赖关系。",
-                max_turns=MAX_TURNS,
-                permission_mode="bypassPermissions"  # 启用完全文件系统访问权限
-            )
+        # 创建工具管理器
+        self.tool_manager = GeminiToolManager()
+
+        # 创建模型（不带工具，稍后按需添加）
+        self.model = genai.GenerativeModel(
+            model_name=DEFAULT_MODEL,
+            system_instruction="你是代码仓库结构分析专家，擅长识别项目模块划分和依赖关系。"
         )
 
-        self._connected = False  # 连接状态
+        self._connected = False  # 连接状态（保持兼容性）
 
     async def scan_repository(self, repo_path: str) -> Dict[str, Any]:
         """
         完整扫描仓库结构（3阶段设计）
 
-        阶段1: 结构扫描与模块识别（1次工具调用）
-        阶段2: 依赖分析（50次工具调用）
-        阶段3: 综合分析（0次工具调用）
+        阶段1: 结构扫描与模块识别
+        阶段2: 依赖分析
+        阶段3: 综合分析
 
         Args:
             repo_path: 仓库根目录路径
@@ -79,10 +75,8 @@ class StructureScannerAgent:
                 "file_module_mapping": {...}
             }
         """
-        # 确保已连接（首次调用时）
-        if not self._connected:
-            await self.client.connect()
-            self._connected = True
+        # 标记为已连接（兼容性）
+        self._connected = True
 
         # 尝试加载完整缓存
         cached_final = self.debug_helper.load_cached_data("01_structure_scan_final")
@@ -142,41 +136,18 @@ class StructureScannerAgent:
         """
         阶段1: 结构扫描与模块识别
 
-        工具调用: 1次 scan_repository_structure
-
-        职责:
-        - 扫描仓库结构
-        - 识别所有业务功能模块
-        - 选择关键文件（只有路径，不分析）
-        - 初步判断模块分层
-        - 列出所有相关文件
-
         Returns:
             {
                 "project_info": {...},
-                "modules": [
-                    {
-                        "name": "模块名",
-                        "layer_guess": "business",
-                        "responsibility": "简短描述",
-                        "key_files_paths": ["path1", "path2"],
-                        "all_files": [...]
-                    }
-                ]
+                "modules": [...]
             }
         """
         # 使用 PromptBuilder 构建提示词
         prompt = StructurePromptBuilder.build_scan_and_identify_prompt(repo_path)
 
-        # Phase 1 使用独立session
-        # 原因：下一阶段会通过结构化数据传递输出，不需要对话历史
-
-        # 使用带重试的查询，验证返回的JSON包含modules字段
-        response_text, overview = await ClaudeQueryHelper.query_with_json_retry(
-            client=self.client,
+        # 调用 Gemini with function calling
+        response_text, overview = await self._call_with_tools(
             prompt=prompt,
-            session_id="structure_scan_phase1",
-            max_attempts=3,
             validator=lambda r: r and r.get('modules')
         )
 
@@ -189,25 +160,9 @@ class StructureScannerAgent:
         """
         阶段2: 依赖分析
 
-        工具调用: 50次 extract_imports_and_exports
-
-        职责:
-        - 从阶段1结果中提取所有关键文件路径
-        - 逐个分析关键文件
-        - 提取 imports/exports
-        - 不做复杂推理
-
         Returns:
             {
-                "file_dependencies": [
-                    {
-                        "path": "src/module/main.js",
-                        "imports": [...],
-                        "exports": [...],
-                        "language": "javascript",
-                        "module": "模块名"
-                    }
-                ]
+                "file_dependencies": [...]
             }
         """
         modules = structure_overview.get('modules', [])
@@ -227,15 +182,9 @@ class StructureScannerAgent:
             repo_path, all_key_files
         )
 
-        # Phase 2 使用独立session，避免Phase 1对话历史的冗余
-        # 必要的信息已通过 all_key_files 参数显式传递
-
-        # 使用带重试的查询，验证返回的JSON包含file_dependencies字段
-        response_text, dependencies = await ClaudeQueryHelper.query_with_json_retry(
-            client=self.client,
+        # 调用 Gemini
+        response_text, dependencies = await self._call_with_tools(
             prompt=prompt,
-            session_id="structure_scan_phase2",
-            max_attempts=3,
             validator=lambda r: r and r.get('file_dependencies')
         )
 
@@ -248,47 +197,155 @@ class StructureScannerAgent:
         """
         阶段3: 综合分析
 
-        工具调用: 0次（纯分析）
-
-        职责:
-        - 将依赖信息整合回模块
-        - 基于真实依赖精确分层
-        - 构建依赖图
-        - 生成文件映射
-
         Returns:
-            {
-                "project_info": {...},
-                "module_hierarchy": {...},
-                "dependency_graph": {...},
-                "file_module_mapping": {...}
-            }
+            最终结构数据
         """
         # 使用 PromptBuilder 构建提示词
         prompt = StructurePromptBuilder.build_finalize_structure_prompt(
             structure_overview, dependencies
         )
 
-        # Phase 3 使用独立session，避免前两阶段对话历史的冗余
-        # Phase 1和2的输出已通过 structure_overview 和 dependencies 参数显式传递
-
-        # 使用带重试的查询，验证返回的JSON包含module_hierarchy字段
-        response_text, final_structure = await ClaudeQueryHelper.query_with_json_retry(
-            client=self.client,
+        # 调用 Gemini（不需要工具）
+        response_text, final_structure = await self._call_with_tools(
             prompt=prompt,
-            session_id="structure_scan_phase3",
-            max_attempts=3,
-            validator=lambda r: r and r.get('module_hierarchy')
+            validator=lambda r: r and r.get('module_hierarchy'),
+            use_tools=False  # 最后阶段不需要工具
         )
 
         self.last_response = response_text
         return final_structure
 
+    async def _call_with_tools(
+        self,
+        prompt: str,
+        validator=None,
+        use_tools: bool = True,
+        max_attempts: int = 3
+    ):
+        """
+        使用工具调用 Gemini，支持多轮对话
+
+        Args:
+            prompt: 提示词
+            validator: 验证函数
+            use_tools: 是否启用工具
+            max_attempts: 最大重试次数
+
+        Returns:
+            (response_text, parsed_json)
+        """
+        last_error = None
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                # 创建带工具的模型
+                if use_tools:
+                    model = genai.GenerativeModel(
+                        model_name=DEFAULT_MODEL,
+                        system_instruction="你是代码仓库结构分析专家。请使用提供的工具来分析代码结构。",
+                        tools=self.tool_manager.get_function_declarations()
+                    )
+                else:
+                    model = self.model
+
+                # 开始聊天
+                chat = model.start_chat(enable_automatic_function_calling=False)
+
+                # 发送初始消息
+                response = chat.send_message(prompt)
+
+                # 处理多轮工具调用
+                max_turns = MAX_TURNS
+                turn_count = 0
+
+                while turn_count < max_turns:
+                    turn_count += 1
+
+                    # 检查是否有函数调用
+                    if response.candidates and response.candidates[0].content.parts:
+                        parts = response.candidates[0].content.parts
+
+                        # 检查是否有文本响应
+                        text_parts = [p.text for p in parts if hasattr(p, 'text') and p.text]
+
+                        if text_parts:
+                            # 有文本响应，尝试提取 JSON
+                            response_text = ''.join(text_parts)
+                            parsed_json = JSONExtractor.extract(response_text)
+
+                            if parsed_json and (not validator or validator(parsed_json)):
+                                return response_text, parsed_json
+                            elif parsed_json:
+                                # JSON 验证失败
+                                last_error = "JSON验证失败"
+                                if attempt < max_attempts:
+                                    print(f"          ⚠️  JSON验证失败，重试 {attempt}/{max_attempts-1}...")
+                                    break
+                                else:
+                                    raise ValueError(f"JSON验证失败（尝试{max_attempts}次）")
+                            else:
+                                # 没有提取到 JSON，继续
+                                pass
+
+                        # 检查是否有函数调用
+                        function_calls = [p for p in parts if hasattr(p, 'function_call')]
+
+                        if function_calls:
+                            # 执行函数调用
+                            function_responses = []
+
+                            for fc in function_calls:
+                                func_name = fc.function_call.name
+                                func_args = dict(fc.function_call.args)
+
+                                print(f"          🔧 调用工具: {func_name}")
+
+                                # 执行函数
+                                result = self.tool_manager.execute_function(func_name, func_args)
+
+                                # 构建响应
+                                function_responses.append(
+                                    genai.protos.Part(
+                                        function_response=genai.protos.FunctionResponse(
+                                            name=func_name,
+                                            response={"result": json.dumps(result, ensure_ascii=False)}
+                                        )
+                                    )
+                                )
+
+                            # 发送函数响应
+                            response = chat.send_message(function_responses)
+                        else:
+                            # 没有更多工具调用，但也没有有效 JSON
+                            last_error = "未提取到有效JSON"
+                            if attempt < max_attempts:
+                                print(f"          ⚠️  未提取到有效JSON，重试 {attempt}/{max_attempts-1}...")
+                                break
+                            else:
+                                raise ValueError(f"未提取到有效JSON（尝试{max_attempts}次）")
+
+                # 达到最大轮次
+                last_error = "达到最大对话轮次"
+                if attempt < max_attempts:
+                    print(f"          ⚠️  达到最大对话轮次，重试 {attempt}/{max_attempts-1}...")
+                    continue
+                else:
+                    raise ValueError(f"达到最大对话轮次（{max_turns}轮）")
+
+            except Exception as e:
+                last_error = str(e)
+                if attempt < max_attempts:
+                    print(f"          ⚠️  查询异常：{e}，重试 {attempt}/{max_attempts-1}...")
+                    continue
+                else:
+                    print(f"          ❌ 查询异常：{e}，已达最大重试次数")
+                    raise
+
+        raise ValueError(f"查询失败（尝试{max_attempts}次）：{last_error}")
+
     async def disconnect(self):
-        """断开连接并清理资源"""
-        if self._connected:
-            await self.client.disconnect()
-            self._connected = False
+        """断开连接并清理资源（兼容性方法）"""
+        self._connected = False
 
 
 # ============================================================================
@@ -304,20 +361,20 @@ async def test_scanner():
     from utils.debug_helper import DebugHelper
 
     # 测试参数
-    repo_path = "/Users/huli/svn_work/xiaoyue_sdk_hippy"  # 修改为你的测试仓库路径
+    repo_path = "/home/user/claude-deep-wiki"  # 当前项目路径
 
     print("=" * 60)
-    print("🧪 结构扫描 Agent 独立测试")
+    print("🧪 结构扫描 Agent 独立测试 (Gemini)")
     print("=" * 60)
 
     # 创建 Debug Helper
     debug_helper = DebugHelper(enabled=True, verbose=True)
 
-    # 创建扫描 Agent（Agent 内部会创建 client）
-    scanner = StructureScannerAgent(debug_helper, verbose=True)
+    # 创建扫描 Agent
+    scanner = StructureScannerAgent(debug_helper)
 
     try:
-        # 执行扫描（Agent 会自动连接和设置权限）
+        # 执行扫描
         structure = await scanner.scan_repository(repo_path)
 
         # 输出结果摘要
@@ -360,4 +417,3 @@ async def test_scanner():
 if __name__ == "__main__":
     import asyncio
     asyncio.run(test_scanner())
-

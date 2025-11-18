@@ -1,5 +1,8 @@
-# Claude Agent SDK and Core Dependencies
-claude-agent-sdk>=0.1.3               # Claude API client (Agent SDK uses this)
+# Google Gemini SDK (替代 Claude Agent SDK)
+google-generativeai>=0.8.5           # Google Gemini API
+
+# Claude Agent SDK and Core Dependencies (保留以备后用)
+# claude-agent-sdk>=0.1.3             # Claude API client (Agent SDK uses this)
 # Note: claude-agent-sdk is not yet on PyPI, will need to install from GitHub
 
 # Code Parsing and Analysis
